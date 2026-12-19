@@ -8,6 +8,7 @@ import { useBackground } from '../../hooks/useBackground';
 import { Badge, Button, Card, Input, type Tone } from '../primitives';
 import { PROJECT_LABEL, PROJECT_TONE, errText } from '../research/labels';
 import { OpsPanel } from './OpsPanel';
+import { CoordinatorRolloverCard } from './CoordinatorRolloverCard';
 import { PoolLinkCard } from './PoolLinkCard';
 import { SessionTabsPanel } from './SessionTabsPanel';
 
@@ -271,6 +272,7 @@ export function LoopDashboard({ id, onEdit, onDeleted }: { id: string; onEdit: (
       </Card>
 
       <PoolLinkCard project={p} {...(round && { round })} current={current} assignments={assignments} busy={busy} act={act} />
+      {p.orchestration && <CoordinatorRolloverCard loopId={p.id} refreshKey={p.updatedAt} onChanged={load} />}
 
       {LOOP_AGENTS.filter((a) => p.config.agents[a].enabled).map((agent) => (
         <AgentCard key={agent} agent={agent} view={view} assignments={current.filter((a) => a.agent === agent)} busy={busy} act={act} />

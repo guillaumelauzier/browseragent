@@ -1,7 +1,9 @@
 import { assertConfirmed, previewDraft, type PreviewResult } from '../research/orchestration/configDraft';
 import { RegistryError, migrateLegacyLoopProject, type RegistryProject } from '../research/orchestration/registry';
 import type { RegistryStore } from '../research/orchestration/RegistryStore';
+import type { LoopRollover } from '../research/loop/coordinatorRollover';
 import type { LoopRepository } from '../research/loop/LoopRepository';
+import { AgentError } from '../shared/types/results';
 import {
   DEFAULT_MASTER_TEMPLATE,
   MAX_TEMPLATE_CHARS,
@@ -25,6 +27,23 @@ export interface OrchestrationDeps {
   /** Master prompt library (#30). Absent: prompt requests are refused. */
   prompts?: PromptLibrary;
   now?: () => number;
+  /** Coordinator rollover of linked loops (#31). Absent: rollover requests are refused. */
+  rollover?: Pick<LoopRollover, 'status' | 'start' | 'capture' | 'confirm' | 'cancel'>;
+}
+
+const LOOP_ID = /^[\w:.-]{1,200}$/;
+const MAX_REPLY_CHARS = 200_000;
+
+function rolloverOf(d: OrchestrationDeps, loopId: unknown): { r: NonNullable<OrchestrationDeps['rollover']>; id: string } {
+  if (!d.rollover) throw new AgentError('INVALID_STATE', 'Coordinator rollover is not available here.');
+  if (typeof loopId !== 'string' || !LOOP_ID.test(loopId)) throw new AgentError('INVALID_ACTION', 'Unknown research loop.');
+  return { r: d.rollover, id: loopId };
+}
+
+function text(v: unknown, what: string, max: number): string {
+  if (typeof v !== 'string' || !v.trim()) throw new AgentError('INVALID_ACTION', `Paste ${what} first.`);
+  if (v.length > max) throw new AgentError('INVALID_ACTION', `The ${what} is too long.`);
+  return v;
 }
 
 type OrchRequest = Extract<UiRequest, { type: `orch${string}` }>;
@@ -52,6 +71,26 @@ export async function routeOrchestration(req: OrchRequest, d: OrchestrationDeps)
       const p = migrateLegacyLoopProject(lp, now);
       const existing = await d.registry.get(p.id);
       return existing ?? d.registry.save(p, null);
+    }
+    case 'orchRolloverStatus': {
+      const { r, id } = rolloverOf(d, req.loopId);
+      return r.status(id);
+    }
+    case 'orchRolloverStart': {
+      const { r, id } = rolloverOf(d, req.loopId);
+      return r.start(id);
+    }
+    case 'orchRolloverCapture': {
+      const { r, id } = rolloverOf(d, req.loopId);
+      return r.capture(id, text(req.url, 'the new conversation link', 2_000).trim());
+    }
+    case 'orchRolloverConfirm': {
+      const { r, id } = rolloverOf(d, req.loopId);
+      return r.confirm(id, text(req.reply, "the new coordinator's reply", MAX_REPLY_CHARS));
+    }
+    case 'orchRolloverCancel': {
+      const { r, id } = rolloverOf(d, req.loopId);
+      return r.cancel(id);
     }
     case 'orchPromptList':
     case 'orchPromptValidate':

@@ -332,7 +332,7 @@ Links written by models are clickable only if they point to
 rounds, assignments, turns and events. It is the same after a restart. It
 shows:
 
-* the coordinator generation (always 1 until rollover, #31);
+* the coordinator generation (always 1: the panel does not read the registry yet; the "Coordinator rollover" card shows a linked loop's active generation, #31);
 * each conversation's state: idle, sending, waiting for reply, needs you,
   blocked, usage-limit cooldown or disabled, with its capabilities (#41) and
   current problem;
@@ -467,6 +467,39 @@ during the freeze and a rollback, restart recovery, the status route, and
 no lease, scheduler or sent-text side effects. `tests/e2e/session-tabs.spec.ts`
 opens a linked 2 + 2 pool through the real extension against local mock
 pages. All of this is mock-only, with no live certification.
+
+### Coordinator rollover of a linked loop (#31, `coordinatorRollover.ts`, `CoordinatorRolloverCard.tsx`)
+
+Owner-initiated only. `LoopRollover` drives `RolloverManager` under the
+engine's per-loop lock (`ResearchLoopEngine.withLoop`):
+
+* **start** records the intent (open assignments, wave counters, old URL).
+  While it is not terminal, `stepTurn` types nothing new for the loop
+  (`rolloverHolds`), "Next" and the receipts are held, and work already
+  sent continues to be read and verified. Refused while a coordinator
+  message is submitting, submitted or uncertain.
+* **capture** takes the link the owner pasted (an existing ChatGPT `/c/`
+  conversation used by no project) and fixes the handoff: the rendered
+  master prompt plus the bounded recovery handoff, fingerprinted.
+* **confirm** takes the reply the owner pasted. `checkReady` requires one
+  `coordinator_ready` object with this project ID, the handoff nonce and
+  the protocol version. One compare-and-set save activates the new
+  generation and archives the old one.
+* **adopt** (also run by `recover()` at worker start, before the engine)
+  sets the loop's coordinator to the active generation, marks it briefed,
+  re-addresses never-typed coordinator messages (same text and marker,
+  resealed), and marks messages sent to the old conversation and never
+  answered as failed, so the owner decides whether to ask again.
+
+Context exhaustion (`detectContextExhaustion`) on a linked loop's
+coordinator page blocks that message and records
+`orchestration.rolloverProposal`; it never starts a rollover.
+
+Tests: `tests/integration/research-loop-rollover.test.ts` (owner flow,
+mid-wave freeze, a restart after every transition and inside activation,
+wrong project, wrong nonce, invalid links, a lost compare-and-set, cancel,
+context exhaustion), `tests/unit/loop-rollover-card.test.tsx` and
+`tests/e2e/coordinator-rollover.spec.ts`.
 
 ## Phases and tests
 

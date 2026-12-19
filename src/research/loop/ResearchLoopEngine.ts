@@ -4,6 +4,7 @@ import type { ChatInspection } from '../../shared/types/messages';
 import { DEFAULT_SESSION_TAB_PREFERENCES, planOpenSessions } from './SessionTabPlan';
 import { loopSessionTabProjects } from './sessionTabs';
 import type { ChatDriver } from './ChatDriver';
+import { exhaustionProposal, rolloverHolds, type LoopIo } from './coordinatorRollover';
 import type { PublicationVerifier } from './DriveVerifier';
 import { adaptLegacyRegister, assignmentLabel, deliveryGateProblem, freezeLegacyWave, lastFrozenWave, legacyReceipt, legacyWaveInput, receiptOf, waveBinding } from './legacyPool';
 import { claimedFiles, conversationConflict, redactConversationUrls, redactedConversationUrl } from './isolation';
@@ -1375,6 +1376,8 @@ export class ResearchLoopEngine {
       await this.d.repo.putTurn(turn);
     };
     if (!['pending', 'submitting', 'submitted'].includes(turn.state)) return;
+    // Coordinator rollover (#31): nothing new is typed for a linked loop while one is in progress.
+    if (turn.state === 'pending' && (await rolloverHolds(p, this.d.orchestration?.rollover))) return;
 
     let tabId: number;
     let ins: ChatInspection;
@@ -1407,6 +1410,12 @@ export class ResearchLoopEngine {
     const seen = pooled && ins.blocker?.kind === 'rate_limit' ? { composer: ins.composer } : ins;
     if (observeInspection(p, turn.session, seen, this.now())) await this.save(p);
     if (ins.blocker && (ins.blocker.kind === 'login' || ins.blocker.kind === 'captcha')) return this.blockTurn(p, turn, ins.blocker.message, 'auth');
+    // A full coordinator conversation (#31) only proposes a rollover to the owner; it never starts one.
+    const full = exhaustionProposal(p, turn, ins, this.now());
+    if (full) {
+      await this.save(p);
+      return this.blockTurn(p, turn, full, 'other');
+    }
     if (pooled) {
       // A usage-limit notice (banner, or a short new reply that is the notice) cools the conversation down (#33, #34, #36).
       const quota = detectQuota(ins, turn.state === 'submitted' && !!turn.baseline && ins.assistantCount > turn.baseline.assistantCount);
@@ -2283,6 +2292,21 @@ export class ResearchLoopEngine {
     p.updatedAt = this.now();
     await this.d.repo.putProject(p);
     this.d.emit?.(p);
+  }
+
+  /**
+   * Runs `fn` under this loop's step lock, for the coordinator rollover
+   * (./coordinatorRollover.ts), which re-points a linked loop after a new
+   * coordinator generation is activated. `save` and `event` are the engine's own.
+   */
+  withLoop<T>(id: string, fn: (p: LoopProject, io: LoopIo) => Promise<T>): Promise<T> {
+    return this.locked(id, async () =>
+      fn(await this.project(id), {
+        save: (p) => this.save(p),
+        event: (p, level, message) => this.event(p, level, message, { session: 'coordinator' }),
+        reconcileTabs: async () => void (await this.d.sessionTabs?.reconcile().catch(() => undefined)),
+      }),
+    );
   }
 
   private locked<T>(id: string, fn: () => Promise<T>): Promise<T> {

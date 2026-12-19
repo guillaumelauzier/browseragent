@@ -162,17 +162,19 @@ export function recoveryHandoff(i: Pick<RolloverIntent, 'projectId' | 'oldGenera
   ].join('\n');
 }
 
-export type ReadyCheck = { ok: true } | { ok: false; error: string };
+/** Why a confirmation was refused: `project` means it names another project (a wrong conversation, rolled back at once by callers that choose to). */
+export type ReadyProblem = 'no_reply' | 'count' | 'project' | 'nonce' | 'protocol';
+export type ReadyCheck = { ok: true } | { ok: false; error: string; code: ReadyProblem };
 
 /** Verifies the new coordinator's confirmation: exactly one ready object with this project and nonce. */
 export function checkReady(reply: string, projectId: string, nonce: string): ReadyCheck {
-  if (!reply?.trim() || reply.length > 1_000_000) return { ok: false, error: 'The new coordinator gave no usable reply.' };
+  if (!reply?.trim() || reply.length > 1_000_000) return { ok: false, code: 'no_reply', error: 'The new coordinator gave no usable reply.' };
   const found = jsonCandidates(reply.trim(), (v) => isRecord(v) && v.type === 'coordinator_ready');
-  if (found.length !== 1) return { ok: false, error: found.length ? 'The reply contains more than one confirmation.' : 'The reply contains no coordinator_ready confirmation.' };
+  if (found.length !== 1) return { ok: false, code: 'count', error: found.length ? 'The reply contains more than one confirmation.' : 'The reply contains no coordinator_ready confirmation.' };
   const o = found[0]!;
-  if (o.project_id !== projectId) return { ok: false, error: 'The confirmation names a different project.' };
-  if (o.nonce !== nonce) return { ok: false, error: 'The confirmation does not carry this handoff\'s nonce.' };
-  if (o.protocol !== ASSIGNMENT_PROTOCOL) return { ok: false, error: 'The confirmation uses another protocol version.' };
+  if (o.project_id !== projectId) return { ok: false, code: 'project', error: 'The confirmation names a different project.' };
+  if (o.nonce !== nonce) return { ok: false, code: 'nonce', error: 'The confirmation does not carry this handoff\'s nonce.' };
+  if (o.protocol !== ASSIGNMENT_PROTOCOL) return { ok: false, code: 'protocol', error: 'The confirmation uses another protocol version.' };
   return { ok: true };
 }
 

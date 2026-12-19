@@ -61,9 +61,19 @@ There is **no full backup/restore** of extension state. Proposed requirements fo
 * Removing the extension deletes its storage. Chrome profile backups are outside this project's control.
 * After any restore by re-entry, run **Initialize** only if the coordinator needs the setup message, and check every conversation with the session check before **Start**.
 
-## 5. Coordinator rollover (manual, today)
+## 5. Coordinator rollover
 
-Automated rollover with generations is proposed (#31; [orchestration spec](RESEARCH-ORCHESTRATION.md)); the operations panel always shows generation 1. The current manual procedure uses existing controls:
+**Loops linked to a researcher pool (#31):** use the dashboard's **Coordinator rollover** card.
+
+1. **Start coordinator rollover.** Refused while a coordinator message is in flight or unconfirmed. Nothing new is typed for the loop until the rollover ends; pending work, wave IDs and the old URL are kept.
+2. Create a new private ChatGPT conversation yourself and paste its link (an existing `/c/` conversation that no project uses).
+3. Paste the shown handoff into that conversation and send it yourself, then paste the coordinator's whole reply. It must echo the project ID and the nonce.
+4. On success the new generation is active and the old one archived. **Resume** the loop: a held "Next" or receipts message goes to the new coordinator once. A message already sent to the old conversation is marked failed; use **Ask coordinator again** if it should go to the new one.
+5. **Cancel rollover** at any point keeps the old coordinator. A reply naming another project, three bad replies or a concurrent registry change also roll back.
+
+When the ChatGPT page reports a full conversation, a linked loop waits for you and the card shows the proposal; it never starts a rollover by itself. The operations panel still shows generation 1; the rollover card shows the active generation.
+
+**Unlinked loops** use the manual procedure with existing controls:
 
 1. **Pause** the loop. Configuration cannot change while it is running.
 2. Resolve every outstanding coordinator message (submitting, submitted or uncertain). `updateConfig` refuses to swap a conversation that still has a message in flight.

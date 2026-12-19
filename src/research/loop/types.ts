@@ -146,6 +146,12 @@ export interface LoopOrchestrationLink {
   briefedGeneration?: number;
   /** Register rows of the last snapshot that opened the gate (#38). */
   registerSnapshot?: RegisterRow[];
+  /**
+   * The coordinator page reported context exhaustion (#31): a rollover is
+   * proposed to the owner. Only a proposal; it never starts one. Cleared when
+   * a new coordinator generation is adopted.
+   */
+  rolloverProposal?: { at: number; evidence: string };
   /** Last session check of each pool researcher's conversation, by researcher ID. */
   researcherChecks?: Record<string, SessionCheckResult>;
   /** A round was asked for while the pool still needed its session check: it starts once the check passes. */

@@ -375,11 +375,21 @@
       "id": "ROL-002",
       "component": "rollover",
       "title": "Coordinator rollover mid-cycle preserves pending assignments and blocks duplicate Next",
-      "fixture": "Loop harness with a successor conversation (to build)",
+      "fixture": "Pool harness (tests/integration/poolHarness.ts) with a successor conversation",
       "oracle": "Fake world: no Next to either coordinator until pending work reconciled; researcher ids unchanged",
       "expectedFailureMode": "Duplicate Next or lost assignments",
       "coverage": "integration",
-      "status": "proposed",
+      "status": "executed",
+      "test": {
+        "path": "tests/integration/research-loop-rollover.test.ts",
+        "name": "mid-wave: no new researcher prompt and no receipts while frozen; pending work is carried and sent once after activation"
+      },
+      "executedAt": {
+        "sha": "4e3382b0a39f1ae012f57cae1df8115481908c45",
+        "date": "2026-12-19",
+        "command": "npm test",
+        "result": "pass"
+      },
       "issues": [
         31,
         42

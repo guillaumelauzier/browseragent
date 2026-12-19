@@ -64,7 +64,7 @@ export function linkProblem(rp: RegistryProject | undefined, coordinatorUrl: str
 }
 
 /** The master prompt version to brief the coordinator with. */
-export async function masterPromptVersion(d: LoopOrchestrationDeps, projectId: string, now: number): Promise<PromptVersion> {
+export async function masterPromptVersion(d: Pick<LoopOrchestrationDeps, 'prompts'>, projectId: string, now: number): Promise<PromptVersion> {
   const v = await d.prompts?.resolve(projectId);
   return v ?? { kind: 'version', id: 'builtin#1', scope: 'global', version: 1, schema: 1, template: DEFAULT_MASTER_TEMPLATE, digest: 'builtin', createdAt: now };
 }

@@ -23,32 +23,54 @@ export interface PoolOptions {
   waves?: number;
   /** A wrong nonce in the first reply. */
   staleNonce?: boolean;
-  /** A custom roster instead of 2 Perplexity + 2 Gemini. */
+  /** Researchers per provider (default 2 and 2). */
+  perplexity?: number;
+  gemini?: number;
+  /** Fixture tag and registry project ID (default "pool" and "prj-pool"). */
+  tag?: string;
+  /** Another harness's world and stores: a second project in the same browser (cross-project tests). */
+  shared?: PoolShared;
+  /** A custom roster instead of the default counts. */
   researchers?: NewResearcherInput[];
 }
 
+/** The durable stores and fakes one extension instance owns. */
+export interface PoolShared {
+  clock: Clock;
+  world: FakeChatWorld;
+  drive: FakeDrive;
+  sheet: FakeSheet;
+  registry: MemoryRegistryStore;
+  leases: MemoryLeaseStore;
+  schedulerStore: MemorySchedulerStateStore;
+  intents: MemoryRolloverStore;
+  repo: MemoryLoopRepository;
+}
+
 export async function pool(o: PoolOptions = {}) {
-  const clock = new Clock();
-  const world = new FakeChatWorld(clock);
-  const drive = new FakeDrive(clock.t);
+  const clock = o.shared?.clock ?? new Clock();
+  const world = o.shared?.world ?? new FakeChatWorld(clock);
+  const drive = o.shared?.drive ?? new FakeDrive(clock.t);
   drive.folder(FOLDER_ID);
-  const sheet = new FakeSheet();
-  sheet.values = [[...REGISTER_COLUMNS]];
-  const registry = new MemoryRegistryStore();
+  const sheet = o.shared?.sheet ?? new FakeSheet();
+  if (!o.shared) sheet.values = [[...REGISTER_COLUMNS]];
+  const registry = o.shared?.registry ?? new MemoryRegistryStore();
+  const tag = o.tag ?? 'pool';
   const project = o.researchers
-    ? createProject({ id: 'prj-pool', name: 'Fixture pool', coordinatorUrl: chatgptUrl('pool-coord-1'), researchers: o.researchers, drive: { folderId: FOLDER_ID, registerSpreadsheetId: SHEET_ID, registerRange: 'Register!A1:H' } }, T0, seqRandom('poolx'))
-    : fixtureProject({ id: 'prj-pool', tag: 'pool', perplexity: 2, gemini: 2 });
+    ? createProject({ id: `prj-${tag}`, name: 'Fixture pool', coordinatorUrl: chatgptUrl(`${tag}-coord-1`), researchers: o.researchers, drive: { folderId: FOLDER_ID, registerSpreadsheetId: SHEET_ID, registerRange: 'Register!A1:H' } }, T0, seqRandom(`${tag}x`))
+    : fixtureProject({ id: `prj-${tag}`, tag, perplexity: o.perplexity ?? 2, gemini: o.gemini ?? 2 });
   const rp: RegistryProject = await registry.save(project, null);
-  const leases = new MemoryLeaseStore();
-  const schedulerStore = new MemorySchedulerStateStore();
-  const rollover = new RolloverManager({ intents: new MemoryRolloverStore(), registry, now: clock.now });
-  const repo = new MemoryLoopRepository();
+  const leases = o.shared?.leases ?? new MemoryLeaseStore();
+  const schedulerStore = o.shared?.schedulerStore ?? new MemorySchedulerStateStore();
+  const intents = o.shared?.intents ?? new MemoryRolloverStore();
+  const rollover = new RolloverManager({ intents, registry, now: clock.now });
+  const repo = o.shared?.repo ?? new MemoryLoopRepository();
   const coord = rp.coordinator.active.conversationUrl;
 
   let waveNo = 0;
   let staleLeft = o.staleNonce ? 1 : 0;
   const nexts: string[] = [];
-  world.add(coord, 'chatgpt', (text): Scripted => {
+  const coordinatorScript = (text: string): Scripted => {
     const nonce = text.match(/\[bia nonce ([a-z0-9-]+)\]/)?.[1] ?? text.match(/Copy the nonce (n-[a-z0-9]+)/)?.[1];
     if (nonce) {
       nexts.push(text);
@@ -65,7 +87,8 @@ export async function pool(o: PoolOptions = {}) {
       return { text: 'Register updated.', polls: 1 };
     }
     return { text: 'Noted.', polls: 1 };
-  });
+  };
+  world.add(coord, 'chatgpt', coordinatorScript);
 
   /** What the coordinator does with the receipts: one register row per evidence ID. */
   const integrate = (text: string) => {
@@ -99,7 +122,7 @@ export async function pool(o: PoolOptions = {}) {
   let engine = new ResearchLoopEngine(deps);
   /** A worker restart: a new engine over the same stores. */
   const restart = () => (engine = new ResearchLoopEngine(deps));
-  const created = await engine.create({ projectName: 'Pool loop', coordinatorUrl: coord, perplexity: { url: perplexityUrl('legacy-px') }, gemini: { url: geminiUrl('legacy-gm') }, autoContinue: false });
+  const created = await engine.create({ projectName: `Pool loop ${tag}`, coordinatorUrl: coord, perplexity: { url: perplexityUrl(`legacy-px-${tag}`) }, gemini: { url: geminiUrl(`legacy-gm-${tag}`) }, autoContinue: false });
   // A loop that was initialised earlier and is between rounds.
   const ready: LoopProject = { ...(await repo.getProject(created.id))!, initializedAt: clock.t, phase: 'ready', status: 'awaiting_user' };
   await repo.putProject(ready);
@@ -122,7 +145,12 @@ export async function pool(o: PoolOptions = {}) {
     throw new Error(`not reached: ${v.project.status}/${v.project.phase} ${v.project.blockedReason ?? ''} ${v.assignments.map((a) => `${a.v2?.agentId}:${a.status}:${a.error ?? ''}`).join(' | ')}`);
   };
   const prompts = (agentId: string) => world.userTexts(rp.researchers.find((r) => r.id === agentId)!.conversationUrl!);
+  const shared: PoolShared = { clock, world, drive, sheet, registry, leases, schedulerStore, intents, repo };
   return {
+    shared,
+    deps,
+    intents,
+    coordinatorScript,
     clock,
     world,
     drive,
