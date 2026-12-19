@@ -70,6 +70,23 @@ export async function routeLoop(req: LoopRequest, d: LoopDeps): Promise<UiRespon
       return e.requestNext(req.id);
     case 'loopLinkRegistry':
       return e.linkRegistry(req.id, req.registryProjectId);
+    case 'loopRolloverStatus':
+      return e.rolloverStatus(req.id);
+    case 'loopRollover':
+      switch (req.action) {
+        case 'begin':
+          return e.rolloverBegin(req.id);
+        case 'capture':
+          return e.rolloverCapture(req.id, req.url ?? '');
+        case 'send':
+          return e.rolloverSend(req.id);
+        case 'check':
+          return e.rolloverCheck(req.id);
+        case 'rollback':
+          return e.rolloverRollback(req.id);
+        default:
+          throw new AgentError('INVALID_ACTION', 'Unknown rollover action.');
+      }
     case 'loopRetryCoordinator':
       return e.retryCoordinator(req.id, { confirmDuplicate: req.confirmDuplicate === true });
     case 'loopRetryAgent':

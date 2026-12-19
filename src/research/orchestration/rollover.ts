@@ -231,6 +231,11 @@ export class RolloverManager {
     if (!states.includes(i.state)) throw new RolloverError(`The rollover is ${i.state}; expected ${states.join(' or ')}.`);
   }
 
+  /** The intent as stored, or undefined. */
+  get(id: string): Promise<RolloverIntent | undefined> {
+    return this.d.intents.get(id);
+  }
+
   async isFrozen(projectId: string): Promise<boolean> {
     return dispatchFrozen(await this.d.intents.list(), projectId);
   }

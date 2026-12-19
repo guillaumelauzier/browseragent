@@ -61,9 +61,18 @@ There is **no full backup/restore** of extension state. Proposed requirements fo
 * Removing the extension deletes its storage. Chrome profile backups are outside this project's control.
 * After any restore by re-entry, run **Initialize** only if the coordinator needs the setup message, and check every conversation with the session check before **Start**.
 
-## 5. Coordinator rollover (manual, today)
+## 5. Coordinator rollover
 
-Automated rollover with generations is proposed (#31; [orchestration spec](RESEARCH-ORCHESTRATION.md)); the operations panel always shows generation 1. The current manual procedure uses existing controls:
+**Loops linked to a researcher pool** use the guided rollover in the pool card (**Coordinator rollover**):
+1. **Start coordinator rollover**.
+2. Start a new ChatGPT conversation yourself and send it any first message.
+3. Paste its link and **Capture conversation**.
+4. **Send handoff to the new coordinator**.
+5. Wait for the confirmation (**Check now** to look at once).
+
+Once activated, the operations panel shows the new generation and the held "Next" and receipts go to the new conversation; **Resume** the loop if it was paused. **Roll back** at any point before activation keeps the current coordinator. See [M7 integration contract](M7-INTEGRATION-CONTRACT.md).
+
+**Loops without a pool** use the manual procedure with existing controls:
 
 1. **Pause** the loop. Configuration cannot change while it is running.
 2. Resolve every outstanding coordinator message (submitting, submitted or uncertain). `updateConfig` refuses to swap a conversation that still has a message in flight.

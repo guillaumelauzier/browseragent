@@ -32,6 +32,8 @@ import {
   type LoopOrchestrationDeps,
 } from './orchestrationLink';
 import type { VerifyResult } from './DriveVerifier';
+import { COORDINATOR_IN_FLIGHT, neverTyped, rolloverCarry, rolloverTrigger, rolloverView, ROLLOVER_STATE_LABEL, type RolloverView } from './rolloverFlow';
+import { RolloverError, TERMINAL_ROLLOVER, type RolloverIntent, type RolloverState } from '../orchestration/rollover';
 import {
   NEXT_MESSAGE,
   agentPrompt,
@@ -137,6 +139,16 @@ const RESTART_MESSAGE = 'The extension stopped while sending this message, and t
 const TERMINAL: LoopProject['status'][] = ['completed', 'stopped', 'failed'];
 const TAB_WARNING = 'Configuration saved, but some session tabs could not be opened. Check permissions, sign-in and conversation mappings.';
 const IN_FLIGHT: TurnState[] = ['submitting', 'submitted', 'uncertain'];
+
+/** Rollover refusals (#31) reach the owner as ordinary refusals. */
+async function rolloverCall<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    if (e instanceof RolloverError) throw new AgentError('INVALID_STATE', e.message);
+    throw e;
+  }
+}
 
 const fnv = (s: string) => {
   let h = 0x811c9dc5;
@@ -253,10 +265,15 @@ export class ResearchLoopEngine {
     const round = detail.rounds.find((r) => r.id === detail.project.currentRoundId);
     const current = round ? detail.assignments.filter((a) => a.roundId === round.id) : [];
     const folderId = detail.project.config.driveFolderId;
+    const ops = deriveOps(detail, this.now());
+    // A linked loop's coordinator generation is the pool's active one (rollover, #31).
+    const link = detail.project.orchestration;
+    const rp = link && (await this.d.orchestration?.registry.get(link.registryProjectId).catch(() => undefined));
+    if (rp) ops.coordinatorGeneration = rp.coordinator.active.generation;
     return {
       ...detail,
       nextAction: nextAction(detail),
-      ops: deriveOps(detail, this.now()),
+      ops,
       drive: {
         ...(folderId && { folderId, folderUrl: driveFolderUrl(folderId) }),
         expected: current.length,
@@ -776,6 +793,10 @@ export class ResearchLoopEngine {
   /** One step for every running project (timer, alarm, startup). */
   async tick(): Promise<void> {
     for (const p of await this.d.repo.listProjects()) {
+      // A coordinator rollover (#31) is followed whatever the loop's status: the owner may have paused it.
+      if (p.orchestration?.rollover && !p.orchestration.rollover.settled) {
+        await this.locked(p.id, async () => this.stepRollover(await this.project(p.id), false)).catch((e: unknown) => log.warn('rollover step failed', { project: p.id, error: redactConversationUrls(toActionError(e).message) }));
+      }
       if (p.status !== 'running') continue;
       await this.advance(p.id).catch((e: unknown) => log.warn('loop step failed', { project: p.id, error: redactConversationUrls(toActionError(e).message) }));
     }
@@ -1446,6 +1467,10 @@ export class ResearchLoopEngine {
 
     if (turn.state === 'pending') {
       if (ins.generating) return; // still answering something; wait
+      // A coordinator rollover (#31): nothing new goes to the old coordinator; the message moves to the new one on activation.
+      if (turn.session === 'coordinator' && p.orchestration && (await this.d.orchestration?.rollover?.isFrozen(p.orchestration.registryProjectId))) {
+        return this.blockTurn(p, turn, 'A coordinator rollover is in progress: this message waits for the new coordinator, or for a rollback.', 'other');
+      }
       if (ins.blocker) return this.blockTurn(p, turn, `The page shows a problem, so nothing was sent: ${ins.blocker.message}`, 'other');
       if (turn.marker && ins.markers.includes(turn.marker)) {
         // Already in the conversation (e.g. state lost before it was recorded): never type it twice.
@@ -1633,6 +1658,264 @@ export class ResearchLoopEngine {
     return turn;
   }
 
+  /* ---------------------------- coordinator rollover (#31) ---------------------------- */
+
+  /** The loop's current or last coordinator rollover, for the side panel; null when there is none. */
+  async rolloverStatus(id: string): Promise<RolloverView | null> {
+    const p = await this.project(id);
+    const run = p.orchestration?.rollover;
+    const i = run && (await this.d.orchestration?.rollover?.get(run.intentId));
+    return i ? rolloverView(i) : null;
+  }
+
+  /**
+   * Starts a coordinator rollover for a linked loop: dispatch of "Next" and of
+   * the receipts is frozen; work already sent to researchers continues. Open
+   * assignments and used wave IDs are carried over to the new coordinator.
+   */
+  rolloverBegin(id: string): Promise<RolloverView> {
+    return this.locked(id, async () => {
+      const p = await this.project(id);
+      if (!p.orchestration) throw new AgentError('INVALID_STATE', 'Coordinator rollover is for loops linked to a researcher pool.');
+      if (TERMINAL.includes(p.status)) throw new AgentError('INVALID_STATE', `The loop is ${p.status}.`);
+      const r = this.rollover();
+      const rp = await this.pool(p);
+      const detail = (await this.d.repo.detail(p.id))!;
+      const coord = detail.turns.filter((t) => t.session === 'coordinator').sort((a, b) => a.createdAt - b.createdAt);
+      if (coord.some((t) => COORDINATOR_IN_FLIGHT.includes(t.state))) {
+        throw new AgentError('INVALID_STATE', 'A message to the coordinator is still outstanding. Wait for its reply, or resolve it, before starting a rollover.');
+      }
+      const carry = rolloverCarry(detail.rounds, detail.assignments);
+      const version = await masterPromptVersion(this.orch(), rp.id, this.now());
+      const trigger = rolloverTrigger(coord.at(-1));
+      const i = await rolloverCall(() => r.begin(rp.id, trigger, { ...carry, ...(version.digest !== 'builtin' && { promptVersionId: version.id }) }));
+      p.orchestration.rollover = { intentId: i.id };
+      await this.save(p);
+      await this.event(
+        p,
+        'warning',
+        `Coordinator rollover started (${trigger === 'context_exhausted' ? 'the conversation is full' : 'you asked for it'}). No "${NEXT_MESSAGE}" and no receipts go to the coordinator until the new one is activated or the rollover is rolled back; ${carry.pending.length} open assignment(s) are carried over. Start a new ChatGPT conversation, send it any first message, then capture it here.`,
+        { session: 'coordinator' },
+      );
+      return rolloverView(i);
+    });
+  }
+
+  /**
+   * Captures the new coordinator conversation: it is opened, must show exactly
+   * that ChatGPT conversation, signed in, with a message box, and must not be
+   * used by any project or loop. The handoff (master prompt and recovery
+   * summary) is then fixed and fingerprinted; nothing is typed yet.
+   */
+  rolloverCapture(id: string, url: string): Promise<RolloverView> {
+    return this.locked(id, async () => {
+      const { p, run, r, i } = await this.rolloverRun(id, 'requested', 'conversation_captured');
+      if (typeof url !== 'string' || !conversationKeyOf(url)?.startsWith('chatgpt:')) throw new AgentError('INVALID_ACTION', 'Paste the link of an existing ChatGPT conversation (a /c/… link).');
+      await this.assertIsolated(p.id, { ...p.config, coordinatorUrl: url });
+      const tabId = await this.d.chat.open(url, run.tabId);
+      run.tabId = tabId;
+      await this.save(p);
+      const ins = await this.d.chat.inspect(tabId, 'chatgpt');
+      if (!sameConversation(ins.url, url)) throw new AgentError('INVALID_STATE', 'The tab does not show that conversation. Open it, then capture it again.');
+      if (ins.blocker) throw new AgentError('INVALID_STATE', `The new conversation shows a problem: ${ins.blocker.message}`);
+      if (!ins.composer.found) throw new AgentError('INVALID_STATE', 'The message box of the new conversation was not found (is the page fully loaded and signed in?).');
+      await rolloverCall(() => r.captureConversation(i.id, ins.url));
+      const rp = await this.pool(p);
+      const version = await masterPromptVersion(this.orch(), rp.id, this.now());
+      const prompt = briefing(version, rp, snapshotRoster(rp, 'rollover', this.now()), []);
+      const ready = await rolloverCall(() => r.prepareHandoff(i.id, prompt));
+      await this.event(p, 'info', `New coordinator conversation captured. The handoff (${ready.handoff!.text.length} characters: master prompt and recovery summary) is ready; send it when you are ready.`, { session: 'coordinator' });
+      return rolloverView(ready);
+    });
+  }
+
+  /**
+   * Types the prepared handoff into the new conversation, only on the owner's
+   * request. A handoff whose marker is already there is never typed twice; an
+   * unclear send is checked on the page, never re-sent blindly.
+   */
+  rolloverSend(id: string): Promise<RolloverView> {
+    return this.locked(id, async () => {
+      const { p, run, r, i } = await this.rolloverRun(id, 'handoff_prepared');
+      const url = i.newUrl!;
+      const tabId = await this.d.chat.open(url, run.tabId);
+      run.tabId = tabId;
+      const ins = await this.d.chat.inspect(tabId, 'chatgpt');
+      if (!sameConversation(ins.url, url)) throw new AgentError('INVALID_STATE', 'The tab does not show the captured conversation, so nothing was sent.');
+      let out: RolloverIntent;
+      if (ins.markers.includes(i.marker)) {
+        out = await rolloverCall(() => r.recordSubmit(i.id, 'sent'));
+        run.baseline = { userCount: ins.userCount - 1, assistantCount: Math.min(ins.assistantCount, ins.userCount - 1) };
+        delete run.poll;
+        await this.save(p);
+        await this.event(p, 'warning', 'The handoff was already in the new conversation, so it was not sent again. Waiting for the confirmation.', { session: 'coordinator' });
+        this.d.schedule?.(this.t.pollIntervalMs);
+        return rolloverView(out);
+      }
+      if (ins.blocker) throw new AgentError('INVALID_STATE', `The new conversation shows a problem, so nothing was sent: ${ins.blocker.message}`);
+      if (ins.generating) throw new AgentError('INVALID_STATE', 'The new conversation is still writing a reply; send the handoff once it has finished.');
+      if (!ins.composer.found) throw new AgentError('INVALID_STATE', 'The message box of the new conversation was not found, so nothing was sent.');
+      const text = await rolloverCall(() => r.handoffText(i.id));
+      // Write-ahead: the counts before typing, so the reply is recognised.
+      run.baseline = { userCount: ins.userCount, assistantCount: ins.assistantCount };
+      delete run.poll;
+      await this.save(p);
+      const typed = await this.d.chat.insert(tabId, 'chatgpt', text).catch((e: unknown) => ({ verified: false, length: 0, expected: text.length, error: toActionError(e).message }));
+      if (!typed.verified) {
+        await rolloverCall(() => r.recordSubmit(i.id, 'not_sent'));
+        throw new AgentError('INVALID_STATE', `The handoff could not be typed completely (${typed.length} of ${typed.expected} characters). Nothing was sent.`);
+      }
+      try {
+        const sent = await this.d.chat.submit(tabId, 'chatgpt', text);
+        const seen = sent.sent === 'verified' || ((await this.d.chat.inspect(tabId, 'chatgpt').catch(() => undefined))?.markers.includes(i.marker) ?? false);
+        out = await rolloverCall(() => r.recordSubmit(i.id, seen ? 'sent' : 'unclear'));
+      } catch (e) {
+        const err = toActionError(e);
+        const beforeClick = err.code === 'INVALID_STATE' || err.code === 'TARGET_NOT_FOUND' || err.code === 'TARGET_NOT_INTERACTABLE';
+        out = await rolloverCall(() => r.recordSubmit(i.id, beforeClick ? 'not_sent' : 'unclear'));
+        if (beforeClick) throw new AgentError('INVALID_STATE', `${err.message} Nothing was sent.`);
+      }
+      await this.save(p);
+      if (out.state === 'handoff_submitted') await this.event(p, 'info', 'Handoff sent to the new coordinator. Waiting for its confirmation (project ID and nonce).', { session: 'coordinator' });
+      else await this.event(p, 'warning', 'Send was clicked, but the new conversation did not show the handoff. It is checked on the page before anything is sent again.', { session: 'coordinator' });
+      this.d.schedule?.(this.t.pollIntervalMs);
+      return rolloverView(out);
+    });
+  }
+
+  /** Checks the new conversation now (the background also does, about every minute). */
+  rolloverCheck(id: string): Promise<RolloverView | null> {
+    return this.locked(id, async () => {
+      const p = await this.project(id);
+      await this.stepRollover(p, true);
+      const run = p.orchestration?.rollover;
+      const i = run && (await this.rollover().get(run.intentId));
+      return i ? rolloverView(i) : null;
+    });
+  }
+
+  /** Abandons the rollover: the old coordinator stays active and "Next" may be sent to it again. */
+  rolloverRollback(id: string): Promise<RolloverView> {
+    return this.locked(id, async () => {
+      const { p, r, i } = await this.rolloverRun(id);
+      const out = await rolloverCall(() => r.rollback(i.id, 'The owner rolled the rollover back.'));
+      await this.settleRollover(p, out);
+      return rolloverView(out);
+    });
+  }
+
+  private rollover(): NonNullable<LoopOrchestrationDeps['rollover']> {
+    const r = this.orch().rollover;
+    if (!r) throw new AgentError('INVALID_STATE', 'Coordinator rollover is not available here.');
+    return r;
+  }
+
+  private async rolloverRun(id: string, ...states: RolloverState[]) {
+    const p = await this.project(id);
+    const run = p.orchestration?.rollover;
+    const r = this.rollover();
+    const i = run && (await r.get(run.intentId));
+    if (!run || !i || TERMINAL_ROLLOVER.includes(i.state)) throw new AgentError('INVALID_STATE', 'No coordinator rollover is in progress.');
+    if (states.length && !states.includes(i.state)) throw new AgentError('INVALID_STATE', `Not now: the rollover is at "${ROLLOVER_STATE_LABEL[i.state]}".`);
+    return { p, run, r, i };
+  }
+
+  /**
+   * One look at the new conversation: reconciles an unclear send by its
+   * marker, verifies a finished reply, and activates once verified. `owner`:
+   * the owner asked, so a page that cannot be read is an error, not a retry.
+   */
+  private async stepRollover(p: LoopProject, owner: boolean): Promise<void> {
+    const run = p.orchestration?.rollover;
+    const r = this.d.orchestration?.rollover;
+    if (!run || run.settled || !r) return;
+    let i = await r.get(run.intentId);
+    if (!i) return;
+    if (i.state === 'submit_uncertain' || i.state === 'handoff_submitted') {
+      let ins: ChatInspection;
+      try {
+        const tabId = await this.d.chat.open(i.newUrl!, run.tabId);
+        run.tabId = tabId;
+        ins = await this.d.chat.inspect(tabId, 'chatgpt');
+        if (!sameConversation(ins.url, i.newUrl!)) throw new AgentError('INVALID_STATE', 'The tab does not show the new coordinator conversation.');
+      } catch (e) {
+        if (owner) throw e;
+        return;
+      }
+      if (i.state === 'submit_uncertain') {
+        i = await rolloverCall(() => r.reconcileSubmit(i!.id, ins.markers));
+        if (i.state === 'handoff_submitted') {
+          run.baseline = { userCount: ins.userCount - 1, assistantCount: Math.min(ins.assistantCount, ins.userCount - 1) };
+          await this.event(p, 'info', 'The handoff is in the new conversation. Waiting for its confirmation.', { session: 'coordinator' });
+        } else await this.event(p, 'warning', 'The handoff is not in the new conversation: nothing was sent. Send it again when you are ready.', { session: 'coordinator' });
+        await this.save(p);
+      } else {
+        const base = run.baseline ?? { userCount: 0, assistantCount: 0 };
+        const text = ins.lastAssistantText;
+        if (ins.assistantCount > base.assistantCount && text.trim() && !ins.generating) {
+          const hash = fnv(text);
+          if (run.poll?.hash === hash && this.now() - run.poll.since >= this.t.replyQuietMs) {
+            i = await rolloverCall(() => r.verify(i!.id, text));
+            delete run.poll;
+            if (i.state === 'handoff_submitted') {
+              // A reply that is not the confirmation: the next reply is checked, up to the limit.
+              run.baseline = { userCount: ins.userCount, assistantCount: ins.assistantCount };
+              await this.event(p, 'warning', `The new coordinator's reply is not a valid confirmation: ${i.error} (attempt ${i.verifyAttempts}). Ask it, in that conversation, to reply with the coordinator_ready JSON from the handoff, or roll back.`, { session: 'coordinator' });
+            }
+          } else if (run.poll?.hash !== hash) run.poll = { hash, since: this.now() };
+        }
+        await this.save(p);
+      }
+    }
+    if (i.state === 'verified') i = await rolloverCall(() => r.activate(i!.id));
+    if (TERMINAL_ROLLOVER.includes(i.state)) return this.settleRollover(p, i);
+    if (i.state === 'handoff_submitted' || i.state === 'submit_uncertain') this.d.schedule?.(this.t.pollIntervalMs);
+  }
+
+  /**
+   * Applies the end of a rollover to the loop, once. Activated: new messages go
+   * to the new coordinator, which already has the briefing; coordinator
+   * messages never typed anywhere move to it. Researcher conversations and
+   * wave IDs are unchanged.
+   */
+  private async settleRollover(p: LoopProject, i: RolloverIntent): Promise<void> {
+    const run = p.orchestration?.rollover;
+    if (!run || run.settled) return;
+    run.settled = true;
+    if (i.state === 'rolled_back') {
+      await this.save(p);
+      await this.event(p, 'warning', `Coordinator rollover rolled back: ${i.error ?? 'no reason given'}. The current coordinator stays active.`, { session: 'coordinator' });
+      this.d.notify?.(p, 'The coordinator rollover was rolled back; the current coordinator stays active.');
+      if (p.status === 'running') this.d.schedule?.(0);
+      return;
+    }
+    p.config.coordinatorUrl = i.newUrl!;
+    delete p.sessionChecks.coordinator;
+    if (run.tabId !== undefined) p.tabs.coordinator = run.tabId;
+    else delete p.tabs.coordinator;
+    if (p.capabilities?.coordinator) delete p.capabilities.coordinator;
+    p.orchestration!.briefedGeneration = i.oldGeneration + 1;
+    let moved = 0;
+    for (const t of (await this.d.repo.detail(p.id))!.turns) {
+      if (t.session !== 'coordinator' || !neverTyped(t) || sameConversation(t.url, i.newUrl!)) continue;
+      t.url = i.newUrl!;
+      sealIntent(t);
+      if (t.state === 'blocked') {
+        t.state = 'pending';
+        delete t.error;
+        delete t.blockKind;
+      }
+      t.updatedAt = this.now();
+      await this.d.repo.putTurn(t);
+      moved++;
+    }
+    await this.save(p);
+    const gen = i.oldGeneration + 1;
+    await this.event(p, 'success', `Coordinator generation ${gen} is active: new messages go to the new conversation${moved ? `, including ${moved} message(s) that had not been sent yet` : ''}. Researcher conversations and wave IDs are unchanged.${p.status === 'running' ? '' : ' Resume the loop to continue.'}`, { session: 'coordinator' });
+    this.d.notify?.(p, `Coordinator generation ${gen} is active.`);
+    if (p.status === 'running') this.d.schedule?.(0);
+  }
+
   /* ---------------------------- researcher pools (opt-in) ---------------------------- */
 
   /**
@@ -1649,6 +1932,7 @@ export class ResearchLoopEngine {
       const round = p.currentRoundId ? detail.rounds.find((r) => r.id === p.currentRoundId) : undefined;
       const busy = (round && !['completed', 'final', 'stopped'].includes(round.state)) || detail.assignments.some((a) => a.status !== 'completed') || detail.turns.some((t) => t.state === 'pending' || t.state === 'blocked' || IN_FLIGHT.includes(t.state));
       if (busy) throw new AgentError('INVALID_STATE', 'Finish or stop the open round first: a wave never changes protocol halfway.');
+      if (p.orchestration?.rollover && !p.orchestration.rollover.settled) throw new AgentError('INVALID_STATE', 'A coordinator rollover is in progress: activate or roll it back first.');
       if (registryProjectId === null) {
         if (!p.orchestration) return p;
         delete p.orchestration;

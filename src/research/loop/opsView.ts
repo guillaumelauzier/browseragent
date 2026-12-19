@@ -21,7 +21,7 @@ export interface SessionOps {
 }
 
 export interface OpsView {
-  /** Coordinator conversation generation. Always 1 until coordinator rollover (#31) exists. */
+  /** Coordinator conversation generation: the pool's active one for linked loops (rollover, #31), otherwise 1. */
   coordinatorGeneration: number;
   status: LoopStatus;
   mode: { kind: 'one_wave' | 'continuous'; limit?: number; started: number };

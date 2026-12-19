@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { updateResearcher } from '../../src/research/orchestration/registry';
-import { SHEET_ID, geminiUrl, perplexityUrl } from '../orchestrationFixtures';
+import { SHEET_ID, chatgptUrl, geminiUrl, perplexityUrl } from '../orchestrationFixtures';
 import { pool } from './poolHarness';
 
 describe('research loop with a researcher pool (opt-in)', () => {
@@ -319,6 +319,153 @@ describe('research loop with a researcher pool (opt-in)', () => {
       expect(s.prompts(gm2!.id)).toHaveLength(1);
       const v = await s.engine.view(s.id);
       expect(v.events.some((e) => /the limit is the account's/.test(e.message))).toBe(true);
+    });
+  });
+
+  describe('coordinator rollover (owner-driven)', () => {
+    const newCoord = chatgptUrl('pool-coord-2');
+    type Pool = Awaited<ReturnType<typeof pool>>;
+    /** The successor conversation: confirms the handoff (or answers `reply`), then behaves like the coordinator. */
+    const successor = (s: Pool, reply?: (ready: string) => string) => {
+      const old = s.world.conv(s.coord).respond;
+      return s.world.add(newCoord, 'chatgpt', (text, c) => {
+        const ready = text.match(/\{"type":"coordinator_ready"[^\n]*\}/)?.[0];
+        if (ready) return { text: reply ? reply(ready) : 'Taking over.\n```json\n' + ready + '\n```', polls: 1 };
+        return old(text, c);
+      });
+    };
+    const ticks = async (s: Pool, n: number) => {
+      for (let k = 0; k < n; k++) {
+        s.clock.tick(1_000);
+        await s.engine.tick();
+      }
+    };
+    const status = async (s: Pool) => (await s.engine.rolloverStatus(s.id))!;
+
+    it('moves the coordinator mid-wave: holds "Next" and the receipts, hands off, verifies, activates once', async () => {
+      const s = await pool({ waves: 2 });
+      await s.engine.linkRegistry(s.id, s.rp.id);
+      await s.engine.start(s.id);
+      await s.until((x) => x.phase === 'researching', 10);
+      const urls = s.rp.researchers.map((r) => [r.id, r.conversationUrl]);
+
+      const begun = await s.engine.rolloverBegin(s.id);
+      expect(begun).toMatchObject({ state: 'requested', trigger: 'owner_request', oldGeneration: 1, pendingCount: 4, lastWaveId: 'W-001', newConversation: false });
+      const oldTexts = s.world.userTexts(s.coord).length;
+      await expect(s.engine.rolloverBegin(s.id)).rejects.toThrow(/already in progress/);
+      await s.engine.pause(s.id);
+      await expect(s.engine.linkRegistry(s.id, null)).rejects.toThrow(/rollover is in progress|never changes protocol/);
+      await s.engine.resume(s.id);
+
+      successor(s);
+      await expect(s.engine.rolloverCapture(s.id, perplexityUrl('not-chatgpt'))).rejects.toThrow(/ChatGPT conversation/);
+      await expect(s.engine.rolloverCapture(s.id, s.coord)).rejects.toThrow(/already used by this project|another/);
+      const ready = await s.engine.rolloverCapture(s.id, newCoord);
+      expect(ready.state).toBe('handoff_prepared');
+      expect(ready.handoffChars).toBeGreaterThan(200);
+      expect(s.world.userTexts(newCoord)).toEqual([]);
+
+      const sent = await s.engine.rolloverSend(s.id);
+      expect(sent.state).toBe('handoff_submitted');
+      const handoff = s.world.userTexts(newCoord);
+      expect(handoff).toHaveLength(1);
+      expect(handoff[0]).toMatch(/coordinator handoff/);
+      expect(handoff[0]).toMatch(/W-001-A1/);
+      expect(handoff[0]).toMatch(/This project now uses the bia\.assignments\/v2 assignment protocol/);
+
+      // The background follows the new conversation, and the wave goes on meanwhile.
+      await ticks(s, 6);
+      expect((await status(s)).state).toBe('activated');
+      const rp = (await s.registry.get(s.rp.id))!;
+      expect(rp.coordinator.active).toMatchObject({ generation: 2, conversationUrl: newCoord });
+      expect(rp.coordinator.archived.map((g) => g.generation)).toEqual([1]);
+      expect(rp.researchers.map((r) => [r.id, r.conversationUrl])).toEqual(urls);
+      let v = await s.engine.view(s.id);
+      expect(v.project.config.coordinatorUrl).toBe(newCoord);
+      expect(v.project.orchestration!.briefedGeneration).toBe(2);
+      expect(v.ops.coordinatorGeneration).toBe(2);
+      expect(v.events.some((e) => /Coordinator generation 2 is active/.test(e.message))).toBe(true);
+
+      // The held receipts go to the new coordinator; the old one got nothing after the rollover began.
+      if (v.project.status !== 'running') await s.engine.resume(s.id);
+      await s.until((x) => x.phase === 'ready');
+      expect(s.world.userTexts(newCoord).some((t) => t.includes('verified_receipts'))).toBe(true);
+      expect(s.world.userTexts(s.coord)).toHaveLength(oldTexts);
+
+      // The next "Next" goes to the new coordinator without a second briefing.
+      await s.engine.requestNext(s.id);
+      await s.until((x) => x.phase === 'researching');
+      const next = s.world.userTexts(newCoord).find((t) => /\[bia nonce /.test(t))!;
+      expect(next).not.toMatch(/This project now uses/);
+      v = await s.engine.view(s.id);
+      expect(v.rounds.at(-1)!.researchId).toBe('W-002');
+      expect(s.world.userTexts(s.coord)).toHaveLength(oldTexts);
+    });
+
+    it('checks an unclear send on the page and never types the handoff twice', async () => {
+      const s = await pool();
+      await s.engine.linkRegistry(s.id, s.rp.id);
+      await s.engine.rolloverBegin(s.id);
+      const conv = successor(s);
+      await s.engine.rolloverCapture(s.id, newCoord);
+      conv.unclearSubmit = true;
+      expect((await s.engine.rolloverSend(s.id)).state).toBe('submit_uncertain');
+      // Not on the page: back to "ready to send", nothing re-sent by itself.
+      expect((await s.engine.rolloverCheck(s.id))!.state).toBe('handoff_prepared');
+      expect(s.world.submissions(newCoord)).toHaveLength(1);
+      expect((await s.engine.rolloverSend(s.id)).state).toBe('handoff_submitted');
+      expect(s.world.userTexts(newCoord)).toHaveLength(1);
+      // A send repeated after the handoff is on the page is refused, not typed.
+      await expect(s.engine.rolloverSend(s.id)).rejects.toThrow(/Not now/);
+      await ticks(s, 5);
+      expect((await status(s)).state).toBe('activated');
+    });
+
+    it('rolls back after three replies that are not the confirmation; the old coordinator stays active', async () => {
+      const s = await pool();
+      await s.engine.linkRegistry(s.id, s.rp.id);
+      await s.engine.rolloverBegin(s.id);
+      const conv = successor(s, () => 'I will take over.');
+      await s.engine.rolloverCapture(s.id, newCoord);
+      await s.engine.rolloverSend(s.id);
+      await ticks(s, 4);
+      expect((await status(s)).verifyAttempts).toBe(1);
+      for (const text of ['Ready!', 'Done.']) {
+        conv.messages.push({ role: 'assistant', text });
+        conv.lastChange = s.clock.t;
+        await ticks(s, 3);
+      }
+      const r = await status(s);
+      expect(r).toMatchObject({ state: 'rolled_back', done: true });
+      expect((await s.registry.get(s.rp.id))!.coordinator.active).toMatchObject({ generation: 1, conversationUrl: s.coord });
+      const v = await s.engine.view(s.id);
+      expect(v.project.config.coordinatorUrl).toBe(s.coord);
+      expect(await s.rollover.isFrozen(s.rp.id)).toBe(false);
+      expect(v.events.some((e) => /rolled back/.test(e.message))).toBe(true);
+
+      // "Next" goes to the old coordinator again.
+      await s.engine.start(s.id);
+      await s.until((x) => x.phase === 'researching');
+      expect(s.nexts).toHaveLength(1);
+      expect(s.world.userTexts(newCoord).some((t) => /\[bia nonce /.test(t))).toBe(false);
+    });
+
+    it('refuses a rollover while a coordinator message is outstanding, and lets the owner roll back', async () => {
+      const s = await pool();
+      await expect(s.engine.rolloverBegin(s.id)).rejects.toThrow(/linked to a researcher pool/);
+      await s.engine.linkRegistry(s.id, s.rp.id);
+      await s.engine.start(s.id);
+      // "Next" was typed in the first step and its reply is not in yet.
+      await s.step(1);
+      const coordTurn = (await s.engine.view(s.id)).turns.find((t) => t.session === 'coordinator')!;
+      expect(coordTurn.state).toBe('submitted');
+      await expect(s.engine.rolloverBegin(s.id)).rejects.toThrow(/still outstanding/);
+      await s.until((x) => x.phase === 'researching');
+      await s.engine.rolloverBegin(s.id);
+      const r = await s.engine.rolloverRollback(s.id);
+      expect(r).toMatchObject({ state: 'rolled_back', done: true });
+      await expect(s.engine.rolloverSend(s.id)).rejects.toThrow(/No coordinator rollover is in progress/);
+      expect(await s.rollover.isFrozen(s.rp.id)).toBe(false);
     });
   });
 });

@@ -111,4 +111,16 @@ test('a loop linked to a researcher pool opens the active coordinator and every 
   expect(await mockLog()).toEqual([]);
   await tabsCard.getByRole('button', { name: 'Close tabs opened by the extension' }).click();
   await expect.poll(() => open().length, { timeout: 15_000 }).toBe(0);
+  // Coordinator rollover (#31) from the pool card: start, then roll back. Nothing is typed anywhere.
+  const rollover = panel.getByTestId('loop-rollover');
+  await expect(rollover).toBeVisible();
+  panel.once('dialog', (d) => void d.accept());
+  await rollover.getByRole('button', { name: 'Start coordinator rollover' }).click();
+  await expect(rollover).toContainText('Waiting for the new conversation');
+  await expect(rollover.getByRole('button', { name: 'Capture conversation' })).toBeDisabled();
+  panel.once('dialog', (d) => void d.accept());
+  await rollover.getByRole('button', { name: 'Roll back' }).click();
+  await expect(rollover).toContainText('Last rollover');
+  await expect(rollover).toContainText('Rolled back');
+  expect(await mockLog()).toEqual([]);
 });

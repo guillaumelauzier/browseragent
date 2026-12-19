@@ -150,6 +150,21 @@ export interface LoopOrchestrationLink {
   researcherChecks?: Record<string, SessionCheckResult>;
   /** A round was asked for while the pool still needed its session check: it starts once the check passes. */
   roundAfterCheck?: boolean;
+  /** The coordinator rollover (#31) this loop is running, until it is activated or rolled back. */
+  rollover?: LoopRolloverRun;
+}
+
+/** Engine-side progress of a rollover: the intent itself lives in the rollover store. */
+export interface LoopRolloverRun {
+  intentId: string;
+  /** Tab showing the new conversation. */
+  tabId?: number;
+  /** Conversation counts right before the handoff was typed. */
+  baseline?: { userCount: number; assistantCount: number };
+  /** Reply being written: its hash and since when it is unchanged. */
+  poll?: { hash: string; since: number };
+  /** The activation or rollback has been applied to the loop. */
+  settled?: boolean;
 }
 
 export type CapabilityKind = 'drive_publish' | 'session_access' | 'quota' | 'ui';

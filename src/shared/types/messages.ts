@@ -13,6 +13,7 @@ import type { PreviewResult, ProjectDraft } from '../../research/orchestration/c
 import type { RegistryProject } from '../../research/orchestration/registry';
 import type { PromptActivation, PromptCreateResult, PromptLibraryView } from '../../research/orchestration/promptLibrary';
 import type { LoopAgent, LoopCommand, LoopCommandAck, LoopConfigInput, LoopProject, LoopProjectView, LoopSessionKey } from '../../research/loop/types';
+import type { RolloverView } from '../../research/loop/rolloverFlow';
 import type { OpenSessionsPlan, SessionTabPreferences, SessionTabScope } from '../../research/loop/SessionTabPlan';
 import type { AuthorizedStartGate, SessionTabRow } from '../../research/loop/sessionTabs';
 import type { PublicationFolder, PublicationFormat, PublishPreview, ResearchArtifact, ResearchAssignment, ResearchBudget, ResearchProject, ResearchProjectView, ResearchProjectInput, ResearchSessionInput, ResearchSessionPatch, ResearchSessionView, SourceVerificationState } from '../../research/types';
@@ -159,6 +160,9 @@ export type UiRequest =
   | { type: 'loopRequestNext'; id: string }
   /** Opt-in researcher pool: link the loop to a registry project, or unlink it with null. */
   | { type: 'loopLinkRegistry'; id: string; registryProjectId: string | null }
+  /** Coordinator rollover (#31) of a linked loop, driven by the owner one step at a time. */
+  | { type: 'loopRolloverStatus'; id: string }
+  | { type: 'loopRollover'; id: string; action: 'begin' | 'capture' | 'send' | 'check' | 'rollback'; url?: string }
   | { type: 'loopRetryCoordinator'; id: string; confirmDuplicate?: boolean }
   | { type: 'loopRetryAgent'; id: string; agent: LoopAgent; confirmDuplicate?: boolean }
   | { type: 'loopResolveUncertain'; turnId: string; sent: boolean }
@@ -315,6 +319,8 @@ export interface UiResponseMap extends MemoryResponseMap {
   loopStop: LoopProject;
   loopRequestNext: LoopProject;
   loopLinkRegistry: LoopProject;
+  loopRolloverStatus: RolloverView | null;
+  loopRollover: RolloverView | null;
   loopRetryCoordinator: LoopProject;
   loopRetryAgent: LoopProject;
   loopResolveUncertain: LoopProject;
