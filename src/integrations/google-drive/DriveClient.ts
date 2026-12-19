@@ -51,6 +51,25 @@ export interface DriveFileMeta extends DriveFileRef {
   /** Head revision of a binary file; absent for Google Docs, Sheets and Slides (#37). */
   headRevisionId?: string;
 }
+/** A folder listing and whether it was cut off at `DRIVE_LIST_LIMITS` (#37). */
+export interface FolderListing {
+  files: DriveFileMeta[];
+  truncated: boolean;
+}
+
+/**
+ * Bounds of one folder listing (#37): Drive's page size for the fields
+ * requested, and at most 10 pages / 1,000 files, so a crowded folder costs at
+ * most 10 reads. Past the bound the listing is `truncated` and delivery checks
+ * fail closed rather than guess.
+ */
+export interface DriveListLimits {
+  pageSize: number;
+  maxPages: number;
+  maxFiles: number;
+}
+export const DRIVE_LIST_LIMITS: Readonly<DriveListLimits> = { pageSize: 100, maxPages: 10, maxFiles: 1_000 };
+
 const RETRY_READ = new Set([429, 500, 502, 503, 504]);
 
 /**
@@ -159,14 +178,47 @@ export class DriveClient {
     return this.read<DriveFileMeta>(`${this.endpoints.drive}/files/${encodeURIComponent(id)}?fields=${encodeURIComponent(META_FIELDS)}&supportsAllDrives=true`);
   }
 
-  /** Files directly in a folder, not trashed, changed after `modifiedAfter` (newest first, at most 100). */
+  /**
+   * Files directly in a folder, not trashed, changed after `modifiedAfter`
+   * (newest first), across pages, up to `DRIVE_LIST_LIMITS`. Use
+   * `listFolderPaged` when it matters whether the folder held more.
+   */
   async listFolder(folderId: string, modifiedAfter?: Date): Promise<DriveFileMeta[]> {
+    return (await this.listFolderPaged(folderId, modifiedAfter)).files;
+  }
+
+  /**
+   * Like `listFolder`, and says whether the listing was cut off: `truncated`
+   * is true only when Drive still had files after `maxPages` pages or
+   * `maxFiles` files. A failed page fails the whole listing (no partial result).
+   */
+  async listFolderPaged(folderId: string, modifiedAfter?: Date, limits: Partial<DriveListLimits> = {}): Promise<FolderListing> {
+    const pageSize = limits.pageSize ?? DRIVE_LIST_LIMITS.pageSize;
+    const maxPages = limits.maxPages ?? DRIVE_LIST_LIMITS.maxPages;
+    const maxFiles = limits.maxFiles ?? DRIVE_LIST_LIMITS.maxFiles;
     const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     let q = `'${esc(folderId)}' in parents and trashed = false`;
     if (modifiedAfter) q += ` and modifiedTime > '${modifiedAfter.toISOString()}'`;
-    const p = new URLSearchParams({ q, pageSize: '100', orderBy: 'modifiedTime desc', fields: `files(${META_FIELDS})`, supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' });
-    const r = await this.read<{ files?: DriveFileMeta[] }>(`${this.endpoints.drive}/files?${p.toString()}`);
-    return r.files ?? [];
+    const files: DriveFileMeta[] = [];
+    const tokens = new Set<string>();
+    let token: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const p = new URLSearchParams({ q, pageSize: String(pageSize), orderBy: 'modifiedTime desc', fields: `nextPageToken,files(${META_FIELDS})`, supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' });
+      if (token !== undefined) p.set('pageToken', token);
+      const r = await this.read<{ files?: DriveFileMeta[]; nextPageToken?: unknown }>(`${this.endpoints.drive}/files?${p.toString()}`);
+      const got = Array.isArray(r.files) ? r.files : [];
+      const room = maxFiles - files.length;
+      files.push(...got.slice(0, room));
+      const next = typeof r.nextPageToken === 'string' && r.nextPageToken ? r.nextPageToken : undefined;
+      if (got.length > room) return { files, truncated: true };
+      if (next === undefined) return { files, truncated: false };
+      if (files.length >= maxFiles) return { files, truncated: true };
+      // A token seen before would list the same pages again: the listing cannot be trusted.
+      if (tokens.has(next)) throw new AgentError('DATA_SOURCE_ERROR', 'Google Drive repeated a page of the folder listing.', true);
+      tokens.add(next);
+      token = next;
+    }
+    return { files, truncated: true };
   }
 
   /**

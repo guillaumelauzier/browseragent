@@ -41,6 +41,7 @@ These modules are typed and tested, under `src/research/orchestration/`, beside 
 | `registerGate.ts` | #38 |
 | `privacy.ts` + `src/shared/privacy/` | #44 |
 
+- **Drive folder listings (#37):** `DriveClient.listFolderPaged` follows `nextPageToken` up to `DRIVE_LIST_LIMITS` (10 pages × 100, 1,000 files) and returns `{ files, truncated }`; `listFolder` returns the same bounded files. `DriveReadPort.listFolderPaged` is optional (ports without it are treated as complete). A truncated listing marks the baseline truncated and makes `verifyDelivery` answer `inaccessible` (`error`) and `DrivePublicationVerifier` answer `error` unless two candidates already make it `ambiguous`, so no receipt is issued and "Next" stays blocked; an error on any page fails the check. Fake-endpoint tests only; not live-validated.
 - **Storage:** IndexedDB schema v5 adds the local-only stores `orchestrationRegistry`, `orchestrationPrompts` and `orchestrationState`.
 - **IDs:** legacy loops migrate explicitly. The legacy keys `perplexity` and `gemini` become stable researcher IDs.
 - **Engine integration (opt-in):** `ResearchLoopEngine` drives a researcher pool when the owner links a loop to a registry project (`loopLinkRegistry`, see `src/research/loop/orchestrationLink.ts`). Unlinked loops keep the legacy two-agent dispatch and coordinator protocol, but their delivery gate is the pool's (see "One delivery and register gate" below). A linked loop:

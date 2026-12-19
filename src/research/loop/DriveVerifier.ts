@@ -1,7 +1,7 @@
 import type { DriveClient, DriveFileMeta } from '../../integrations/google-drive/DriveClient';
 import { FOLDER_MIME } from '../../integrations/google-drive/DriveClient';
 import { AgentError, toActionError } from '../../shared/types/results';
-import { fingerprint, normalizedTextFingerprint, revisionKey, type DriveReadPort } from '../orchestration/deliveryReceipt';
+import { fingerprint, listFolderComplete, normalizedTextFingerprint, revisionKey, type DriveReadPort } from '../orchestration/deliveryReceipt';
 import { parseDriveFileId } from './identity';
 import { SESSION_LABEL, type DriveVerificationSettings, type LoopAssignment, type PublicationReport, type VerifiedArtifact } from './types';
 
@@ -75,7 +75,8 @@ function safeLink(f: DriveFileMeta): string {
  */
 export class DrivePublicationVerifier implements PublicationVerifier {
   constructor(
-    private readonly meta: Pick<DriveClient, 'fileMeta' | 'listFolder'>,
+    /** `listFolderPaged` (DriveClient has it) lets a cut-off folder listing fail closed (#37). */
+    private readonly meta: Pick<DriveClient, 'fileMeta' | 'listFolder'> & Partial<Pick<DriveClient, 'listFolderPaged'>>,
     private readonly content?: Pick<DriveClient, 'readText'>,
   ) {}
 
@@ -110,7 +111,13 @@ export class DrivePublicationVerifier implements PublicationVerifier {
         }
       }
       if (!candidate) {
-        const files = (await this.meta.listFolder(a.driveFolderId, new Date(since))).filter((f) => !this.disqualify(f, input, since));
+        const listing = await listFolderComplete(this.readPort(), a.driveFolderId, new Date(since));
+        const files = listing.files.filter((f) => !this.disqualify(f, input, since));
+        if (listing.truncated) {
+          // The cut-off part may hold the document or a second match: never verified, never "missing" (#37).
+          if (files.length > 1) return { status: 'ambiguous', message: `${files.length} documents in the folder match ${a.researchId} (${SESSION_LABEL[a.agent]}), and the folder holds more than can be listed. Confirm the right one yourself.`, candidates: files.slice(0, 10).map((f) => ({ id: f.id, name: f.name })) };
+          return { status: 'error', message: `The Drive folder has more files changed since the prompt was sent than can be listed (${listing.files.length} read), so the document for ${a.researchId} (${SESSION_LABEL[a.agent]}) cannot be confirmed. Report its file ID, or move older files out of the folder.`, auth: false };
+        }
         if (!files.length) return { status: 'missing', message: `No document for ${a.researchId} (${SESSION_LABEL[a.agent]}) in the folder yet${notes.length ? `. ${notes.join(' ')}` : '.'}` };
         const exact = files.filter((f) => normName(f.name) === normName(a.expectedFile));
         const pick = exact.length === 1 ? exact : files;
@@ -163,6 +170,7 @@ export class DrivePublicationVerifier implements PublicationVerifier {
     return {
       fileMeta: (id) => this.meta.fileMeta(id),
       listFolder: (id, after) => this.meta.listFolder(id, after),
+      ...(this.meta.listFolderPaged && { listFolderPaged: (id: string, after?: Date) => this.meta.listFolderPaged!(id, after) }),
       readText: async (f) => {
         if (!content) throw new AgentError('AUTH_REQUIRED', 'Document content checks are not set up.');
         return content.readText(f);

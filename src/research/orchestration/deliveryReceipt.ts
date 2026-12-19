@@ -23,7 +23,7 @@
  * Nothing here writes to Drive. Access errors (auth, 403, 404 of the folder)
  * are `inaccessible`, never verified.
  */
-import type { DriveFileMeta } from '../../integrations/google-drive/DriveClient';
+import type { DriveFileMeta, FolderListing } from '../../integrations/google-drive/DriveClient';
 import { FOLDER_MIME } from '../../integrations/google-drive/DriveClient';
 import { AgentError, toActionError } from '../../shared/types/results';
 import type { AssignmentV2, DeliveryReportV2 } from './assignmentProtocol';
@@ -32,6 +32,11 @@ import type { AssignmentV2, DeliveryReportV2 } from './assignmentProtocol';
 export interface DriveReadPort {
   fileMeta(id: string): Promise<DriveFileMeta>;
   listFolder(folderId: string, modifiedAfter?: Date): Promise<DriveFileMeta[]>;
+  /**
+   * Optional (#37): the paged listing and whether it was cut off. `DriveClient`
+   * has it; ports without it are treated as complete (in-memory fakes).
+   */
+  listFolderPaged?(folderId: string, modifiedAfter?: Date): Promise<FolderListing>;
   readText(file: Pick<DriveFileMeta, 'id' | 'mimeType'>): Promise<string>;
 }
 
@@ -110,7 +115,7 @@ export interface FolderBaseline {
   takenAt: number;
   /** File ID → revision key before dispatch. */
   files: Record<string, string>;
-  /** True when the listing hit `maxBaselineFiles` or `maxDepth`: unlisted pre-existing files are judged on modifiedTime and content only. */
+  /** True when the listing hit `maxBaselineFiles`, `maxDepth` or a folder listing's `DRIVE_LIST_LIMITS`: unlisted pre-existing files are judged on modifiedTime and content only. */
   truncated: boolean;
 }
 
@@ -278,6 +283,15 @@ export async function walkAncestry(port: Pick<DriveReadPort, 'fileMeta'>, file: 
   return { ok: false };
 }
 
+/**
+ * A folder's listing through the port: paged with its truncation flag when the
+ * port can page, otherwise everything `listFolder` returned, as complete.
+ */
+export async function listFolderComplete(port: Pick<DriveReadPort, 'listFolder' | 'listFolderPaged'>, folderId: string, modifiedAfter?: Date): Promise<FolderListing> {
+  if (port.listFolderPaged) return port.listFolderPaged(folderId, modifiedAfter);
+  return { files: await port.listFolder(folderId, modifiedAfter), truncated: false };
+}
+
 /* ------------------------------------------------------------------ */
 /* Baseline                                                            */
 /* ------------------------------------------------------------------ */
@@ -288,7 +302,7 @@ export async function walkAncestry(port: Pick<DriveReadPort, 'fileMeta'>, file: 
  * satisfy an assignment only if its revision changed after dispatch and its
  * content carries the assignment's marker.
  */
-export async function baselineFolder(port: Pick<DriveReadPort, 'listFolder'>, folderIds: readonly string[], now: number, opts: { maxDepth?: number; maxFiles?: number } = {}): Promise<BaselineResult> {
+export async function baselineFolder(port: Pick<DriveReadPort, 'listFolder' | 'listFolderPaged'>, folderIds: readonly string[], now: number, opts: { maxDepth?: number; maxFiles?: number } = {}): Promise<BaselineResult> {
   const maxDepth = opts.maxDepth ?? RECEIPT_LIMITS.maxDepth;
   const maxFiles = opts.maxFiles ?? RECEIPT_LIMITS.maxBaselineFiles;
   const files: Record<string, string> = {};
@@ -306,10 +320,10 @@ export async function baselineFolder(port: Pick<DriveReadPort, 'listFolder'>, fo
       for (const folder of level) {
         if (seen.has(folder)) continue;
         seen.add(folder);
-        const listed = await port.listFolder(folder);
-        // DriveClient lists at most 100 entries per folder.
-        if (listed.length >= 100) truncated = true;
-        for (const f of listed) {
+        const listed = await listFolderComplete(port, folder);
+        // Only a listing cut off at DRIVE_LIST_LIMITS is incomplete (#37).
+        if (listed.truncated) truncated = true;
+        for (const f of listed.files) {
           if (f.mimeType === FOLDER_MIME) {
             next.push(f.id);
             continue;
@@ -455,14 +469,21 @@ export async function verifyDelivery(port: DriveReadPort, input: VerifyDeliveryI
   }
 
   // 2. Search the assignment's folder (direct children) for name-matched files.
-  let listed: DriveFileMeta[];
+  let listing: FolderListing;
   try {
-    listed = await port.listFolder(a.driveFolderId, new Date(input.dispatchedAt - RECEIPT_LIMITS.clockSkewMs));
+    listing = await listFolderComplete(port, a.driveFolderId, new Date(input.dispatchedAt - RECEIPT_LIMITS.clockSkewMs));
   } catch (e) {
     return { status: 'inaccessible', ...classify(e, "The assignment's Drive folder") };
   }
+  const listed = listing.files;
+  // A cut-off listing may hide the delivery or a second qualifying document:
+  // it never verifies and never reports "missing" (#37, fail closed).
+  const cutOff: Exclude<DeliveryCheck, { status: 'verified' }> | undefined = listing.truncated
+    ? { status: 'inaccessible', reason: 'error', message: `The assignment's Drive folder has more files changed since ${a.assignmentId} was sent than can be listed (${listed.length} read), so its delivery cannot be confirmed. Report the document's file ID, or move older files out of the folder.` }
+    : undefined;
   const named = listed.filter((f) => f.mimeType !== FOLDER_MIME && nameMatches(f.name, a)).slice(0, RECEIPT_LIMITS.maxCandidates);
   if (!named.length) {
+    if (cutOff) return cutOff;
     if (r?.fileId) return { status: 'missing', reason: 'reported_file_not_found', message: `The reported document for ${a.assignmentId} does not exist in Google Drive, and nothing named for it is in the folder.` };
     const claimed = r?.status === 'published' ? ' The researcher reported it as published, but no file was found.' : '';
     return { status: 'missing', reason: 'no_file', message: `No document for ${a.assignmentId} in the assignment folder yet.${claimed}` };
@@ -484,12 +505,13 @@ export async function verifyDelivery(port: DriveReadPort, input: VerifyDeliveryI
     }
     passed.push(c.receipt);
   }
+  if (passed.length > 1) {
+    return { status: 'ambiguous', message: `${passed.length} documents qualify for ${a.assignmentId}. Confirm the right one yourself.`, candidates: passed.map((p) => ({ id: p.fileId, name: p.name })) };
+  }
+  if (cutOff) return cutOff;
   if (passed.length === 1) {
     if (r?.fileId) notes.push(`Found "${passed[0]!.name}" in the folder; the report pointed elsewhere.`);
     return { status: 'verified', receipt: passed[0]!, notes };
-  }
-  if (passed.length > 1) {
-    return { status: 'ambiguous', message: `${passed.length} documents qualify for ${a.assignmentId}. Confirm the right one yourself.`, candidates: passed.map((p) => ({ id: p.fileId, name: p.name })) };
   }
   return firstProblem!;
 }

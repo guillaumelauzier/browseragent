@@ -69,7 +69,14 @@ A document counts as verified only if all of these hold:
 
 The file id in the agent's report is checked first. If there is no usable
 id, the folder is listed. Several matches are reported as ambiguous and left
-to you. An agent's message that it uploaded the document is never enough on
+to you. Folder listings follow Drive's page tokens up to 10 pages of 100
+(1,000 files, `DRIVE_LIST_LIMITS`, #37). If a folder holds more files changed
+since the prompt than that, the listing is cut off and the check fails
+closed: the assignment is never verified or reported missing from a partial
+listing (two matches are still ambiguous), so `Next` stays blocked until the
+agent reports the file id or older files are moved out. A page that fails
+fails the whole check. The pre-dispatch baseline is marked truncated only
+when a listing really hits that bound. An agent's message that it uploaded the document is never enough on
 its own (scenario G). If the document does not appear within the publication
 wait, the assignment becomes "timed out". You can then:
 
@@ -506,5 +513,8 @@ Automated tests never send prompts to real accounts.
   read through the pool's Sheets port, which the background worker wires.
   Receipts of unlinked loops are not sent to the coordinator automatically
   (owner decision); the timeline shows the text to relay. No live Drive or Sheets validation.
+* Folder listings stop at 10 pages / 1,000 files per folder (#37); past that,
+  delivery checks that need the listing fail closed instead of searching
+  further. Paging is tested against a fake Drive endpoint only.
 * A loop runs only while Chrome is open. The minute alarm resumes it after
   the worker sleeps, but not after Chrome is closed.
